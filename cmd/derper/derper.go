@@ -93,6 +93,7 @@ var (
 	rateConfigPath        = flag.String("rate-config", "", "if non-empty, path to JSON rate limit config file. Rate limiting is experimental and subject to change. Configuration is reloaded on SIGHUP.")
 	userRateConfigPath    = flag.String("user-rate-config", "", "if non-empty, path to strict JSON per-user packet policing config. Requires --verify-clients=true, exempts mesh peers from policing, and reloads on SIGHUP.")
 	tailnetRateConfigPath = flag.String("tailnet-rate-config", "", "path to strict per-tailnet aggregate payload policing config; requires --verify-client-url, --verify-clients=false and --verify-client-url-fail-open=false; reloads on SIGHUP")
+	tailnetPolicySync     = flag.Bool("tailnet-policy-sync", false, "sync tailnet rate policy from the coordinator HTTPS /coordinator/policy endpoint; requires --tailnet-rate-config, --tailnet-account-identity and --tailnet-coordinator-config")
 
 	tailnetAccountIdentity = flag.Bool("tailnet-account-identity", false, "require version 2 account identities for every non-mesh tailnet connection; startup-only capability")
 
@@ -180,6 +181,10 @@ func main() {
 		log.Fatalf("derper: %v", err)
 	}
 
+	if err := validateTailnetPolicySyncMode(*tailnetRateConfigPath, *tailnetAccountIdentity, *tailnetCoordinatorConfigPath, *tailnetPolicySync); err != nil {
+		log.Fatalf("derper: %v", err)
+	}
+
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
@@ -216,7 +221,11 @@ func main() {
 		if err := s.SetTailnetAccountIdentity(*tailnetAccountIdentity); err != nil {
 			log.Fatalf("derper: selecting tailnet account identity: %v", err)
 		}
-		if err := s.LoadAndApplyTailnetRateConfig(*tailnetRateConfigPath); err != nil {
+		if *tailnetPolicySync {
+			if err := startTailnetPolicySync(ctx, s, *tailnetRateConfigPath); err != nil {
+				log.Fatalf("derper: starting tailnet policy sync: %v", err)
+			}
+		} else if err := s.LoadAndApplyTailnetRateConfig(*tailnetRateConfigPath); err != nil {
 			log.Fatalf("derper: loading tailnet rate config: %v", err)
 		}
 		if err := startTailnetRateWatchers(ctx, s, *tailnetRateConfigPath); err != nil {

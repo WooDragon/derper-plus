@@ -26,6 +26,7 @@ type tailnetRatePolicy struct {
 type tailnetRateConfig struct {
 	defaultPolicy *tailnetRatePolicy
 	policies      map[string]tailnetRatePolicy
+	revision      uint64
 }
 
 func validRateLimitSubject(subject string) bool {
@@ -86,9 +87,16 @@ func parseTailnetRateConfig(data []byte) (tailnetRateConfig, error) {
 		return cfg, err
 	}
 	for name := range fields {
-		if name != "default" && name != "tailnets" {
+		if name != "default" && name != "tailnets" && name != "policyRevision" {
 			return cfg, fmt.Errorf("unknown config field %q", name)
 		}
+	}
+	if raw, ok := fields["policyRevision"]; ok {
+		revision, err := parseTailnetPolicyRevision(raw)
+		if err != nil {
+			return cfg, fmt.Errorf("policyRevision: %w", err)
+		}
+		cfg.revision = revision
 	}
 	networks, err := strictJSONObject(fields["tailnets"])
 	if err != nil {
@@ -159,6 +167,15 @@ func parseTailnetRateNumber(raw []byte) (int, error) {
 	return int(n), nil
 }
 
+func parseTailnetPolicyRevision(raw []byte) (uint64, error) {
+	text := string(bytes.TrimSpace(raw))
+	n, err := strconv.ParseUint(text, 10, 64)
+	if err != nil || strconv.FormatUint(n, 10) != text || n < 1 || n > 1<<53-1 {
+		return 0, errors.New("expected integer in [1, 9007199254740991]")
+	}
+	return n, nil
+}
+
 func (cfg tailnetRateConfig) policyFor(subject string) (tailnetRatePolicy, bool) {
 	if policy, ok := cfg.policies[subject]; ok {
 		return policy, true
@@ -169,8 +186,46 @@ func (cfg tailnetRateConfig) policyFor(subject string) (tailnetRatePolicy, bool)
 	return tailnetRatePolicy{}, false
 }
 
-// LoadAndApplyTailnetRateConfig validates outside the registry lock. It must
-// first be called before Accept; later calls atomically reload the same mode.
+// ApplyTailnetRateConfig validates data outside the registry lock and atomically
+// applies it. It must first be called before Accept; later calls reload the same
+// mode. It returns the document's optional policyRevision, 0 when absent.
+func (s *Server) ApplyTailnetRateConfig(data []byte) (uint64, error) {
+	cfg, err := parseTailnetRateConfig(data)
+	if err != nil {
+		return 0, err
+	}
+	hasAccounts := cfg.hasAccounts()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.tailnetAccountIdentity && hasAccounts {
+		return 0, errors.New("accounts require startup tailnet account identity capability")
+	}
+	if s.tailnetRate == nil {
+		if s.accepts.Value() != 0 {
+			return 0, errors.New("tailnet mode must be initialized before Accept")
+		}
+		if s.tailnetAccountIdentity && (s.verifyClientsURL == "" || s.verifyClientsLocalTailscaled || s.verifyClientsURLFailOpen || s.userRate != nil) {
+			return 0, errors.New("tailnet account identity requires fail-closed external tailnet admission")
+		}
+		s.tailnetRate = newTailnetRateRegistry(cfg, s.clock.Now)
+	} else {
+		s.tailnetRate.apply(cfg)
+	}
+	return cfg.revision, nil
+}
+
+// TailnetRatePolicyRevision validates data as a tailnet rate policy document and
+// returns its optional policyRevision, 0 when absent.
+func TailnetRatePolicyRevision(data []byte) (uint64, error) {
+	cfg, err := parseTailnetRateConfig(data)
+	if err != nil {
+		return 0, err
+	}
+	return cfg.revision, nil
+}
+
+// LoadAndApplyTailnetRateConfig reads path and atomically applies its policy
+// document.
 func (s *Server) LoadAndApplyTailnetRateConfig(path string) error {
 	file, err := os.Open(path)
 	if err != nil {
@@ -181,26 +236,6 @@ func (s *Server) LoadAndApplyTailnetRateConfig(path string) error {
 	if err != nil {
 		return err
 	}
-	cfg, err := parseTailnetRateConfig(data)
-	if err != nil {
-		return err
-	}
-	hasAccounts := cfg.hasAccounts()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.tailnetAccountIdentity && hasAccounts {
-		return errors.New("accounts require startup tailnet account identity capability")
-	}
-	if s.tailnetRate == nil {
-		if s.accepts.Value() != 0 {
-			return errors.New("tailnet mode must be initialized before Accept")
-		}
-		if s.tailnetAccountIdentity && (s.verifyClientsURL == "" || s.verifyClientsLocalTailscaled || s.verifyClientsURLFailOpen || s.userRate != nil) {
-			return errors.New("tailnet account identity requires fail-closed external tailnet admission")
-		}
-		s.tailnetRate = newTailnetRateRegistry(cfg, s.clock.Now)
-	} else {
-		s.tailnetRate.apply(cfg)
-	}
-	return nil
+	_, err = s.ApplyTailnetRateConfig(data)
+	return err
 }

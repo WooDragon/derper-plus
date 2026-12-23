@@ -42,6 +42,16 @@ func validateTailnetAccountMode(tailnet string, enabled bool) error {
 	return validateTailnetCoordinatorMode(*tailnetCoordinatorConfigPath, tailnet, enabled)
 }
 
+func validateTailnetPolicySyncMode(tailnet string, account bool, coordinator string, sync bool) error {
+	if !sync {
+		return nil
+	}
+	if tailnet == "" || !account || coordinator == "" {
+		return errors.New("--tailnet-policy-sync requires --tailnet-rate-config, --tailnet-account-identity and --tailnet-coordinator-config")
+	}
+	return nil
+}
+
 func startTailnetRateWatchers(ctx context.Context, s *derpserver.Server, path string) error {
 	if err := startTailnetCoordinator(ctx, s); err != nil {
 		return err
@@ -59,6 +69,10 @@ func watchTailnetRateConfig(ctx context.Context, s *derpserver.Server, path stri
 		case <-ctx.Done():
 			return
 		case <-sighup:
+			if *tailnetPolicySync {
+				log.Printf("derper: policy_sync SIGHUP ignored in policy sync mode")
+				continue
+			}
 			if err := s.LoadAndApplyTailnetRateConfig(path); err != nil {
 				log.Printf("derper: tailnet rate config reload failed: %v", err)
 				continue

@@ -100,7 +100,8 @@ requires an explicit false rather than changing that default.
 After replacing the complete policy file, send SIGHUP only to the intended
 local derper process. A valid reload atomically applies to subsequent payloads
 on existing connections. An invalid replacement retains the complete previous
-policy. Reload does not re-identify clients or switch startup modes.
+policy. Reload does not re-identify clients or switch startup modes. In policy
+sync mode the process ignores SIGHUP and does not reread the file on that signal.
 
 Reconnects reuse the subject's balances. Unchanged policies preserve balances.
 Finite changes first settle elapsed time using the old parameters. A smaller
@@ -312,8 +313,10 @@ The client requires HTTP 200, bounds the response to 1 MiB, and validates the
 complete strict document before applying any allocation. It checks version,
 nodeId, bootId, acceptedSeq, generation, numeric ranges, modes, duplicate subjects,
 capacity, and registration of every allocated identity. Generation cannot go
-backward. policyRevision is validated and logged; the client does not maintain a
-second revision high-water mark. The README defines the full wire contract,
+backward. For a coordinator response the client validates and logs
+`policyRevision` and keeps no high-water mark of its own. Only the policy sync
+client below maintains a monotonic `policyRevision` and sha256 state, in memory
+and in the local last-known-good file. The README defines the full wire contract,
 including the coordinator's independent `version:1`, which is not admission v2.
 
 ### Effective limits, lifecycle, and failure behavior
@@ -334,7 +337,9 @@ static accounts is absent, a dynamically finite account leaf defaults to
 
 A response omission retains the identity's last overlay. New identities and a
 restarted process use static policy until their first valid allocation; the
-process does not persist its overlay. Timeouts, non-200 responses, and invalid
+process does not persist its overlay. In policy sync mode the file named by
+`--tailnet-rate-config` is the only persisted policy copy, and the node maintains
+it atomically. Timeouts, non-200 responses, and invalid
 responses retain the last valid overlay and leave data service running. A new
 boot rejected because of clock rollback therefore continues with static policy;
 a running process that already has an overlay retains that overlay on errors.
@@ -379,6 +384,110 @@ public throughput. Dated evidence belongs in the new same-repository
 completed account task. Publication and production-adoption status are tracked
 in this repository's Issue #17 and host operations records. A later commit shall
 reference only the same-repository Issue number.
+
+## Policy sync (--tailnet-policy-sync)
+
+`--tailnet-policy-sync` is a boolean flag that defaults to false and is read at
+startup only. It selects a pull-based source for the local policy file and
+changes no admission rule, identity source, or schema. Enabling it requires all
+three coordinator settings:
+
+- `--tailnet-rate-config=<local-policy-path>`
+- `--tailnet-account-identity=true`
+- `--tailnet-coordinator-config=<config-path>`
+
+Any other combination fails startup validation with
+`--tailnet-policy-sync requires --tailnet-rate-config, --tailnet-account-identity and --tailnet-coordinator-config`.
+Endpoint, node identity, and token semantics come from the coordinator
+configuration above, which this mode does not replace.
+
+### Request and cycle
+
+The node sends `POST /coordinator/policy` on the same origin and token as the
+reporting path, replacing the `/coordinator/report` path. Requests carry
+`Authorization: Bearer <token>` and `Content-Type: application/json`, and the
+body is at most 4096 bytes:
+
+```json
+{
+  "version": 1,
+  "nodeId": "relay-a"
+}
+```
+
+The client reuses the coordinator's 5-second timeout and does not follow
+redirects. One goroutine owns the whole cycle and allows one in-flight request.
+The node syncs once immediately after startup and then every 30 seconds.
+Intervals are not production tuning flags.
+
+The node requires HTTP 200, bounds the response to 1 MiB, and parses the body
+with the same strict parser used for a local static policy file. Top-level
+fields are `default`, `tailnets`, and the optional `policyRevision` integer in
+`[1, 2^53-1]`. The Worker writes the canonical form: an explicit `burst_bytes`,
+an omitted `overrides` written as `{}`, and sorted keys. A response in this mode
+must carry `policyRevision`; a response without one logs
+`result=failure code=policy_invalid` and changes neither the file nor the
+in-memory policy.
+
+### Local last-known-good file
+
+In this mode the file named by `--tailnet-rate-config` is the node-local
+last-known-good policy, and the node rewrites it atomically. The writer creates
+a temporary file in the same directory, fsyncs that file, and renames it over
+the target before it fsyncs the directory. The derper process must therefore be
+able to write that directory. A read-only mount or an unwritable directory makes
+every write fail, so each cycle reports `result=persist_failed` and keeps the
+limits it already applied in memory.
+
+A response changes the local static policy only when its revision is not smaller
+than the local one:
+
+- A larger `policyRevision` applies in memory and rewrites the file.
+- An equal revision with an identical sha256 changes nothing.
+- A smaller revision, or an equal revision with a different sha256, changes
+  neither the file nor the in-memory policy.
+
+A startup file without `policyRevision` counts as local revision 0, so the first
+valid response always supersedes it. A valid startup file reports
+`result=seed_loaded`. A missing, invalid, or oversized startup file is not
+fatal: the process starts on the empty policy `{"tailnets":{}}`, which denies
+every non-mesh subject, reports `result=seed_empty`, and starts syncing
+immediately.
+
+A failed request, non-200 response, or invalid response leaves the current
+policy unchanged, and the next cycle tries again. A failed write or directory
+fsync does not roll back the applied policy: the node keeps the applied bytes as
+pending, reports `result=persist_failed`, and sets a dirty flag. Every later
+cycle retries that write first, independent of whether its own request succeeds,
+returns non-200, or yields a conflict. A cycle that writes successfully reports
+`result=persisted` and clears the pending bytes.
+
+The remaining exception is a restart while a write failure is still unrecovered
+and the Worker is unreachable afterwards. The node then runs on the older
+revision in the file, which can readmit a removed network or restore an old
+allowance. The coordinator overlay is not persisted and is empty after a
+restart, so it cannot mask this. The first sync after the Worker recovers
+returns to the latest revision.
+
+Each cycle logs
+`derper: policy_sync node=<id> policy_revision=<n> sha=<first 12 hex characters> result=<applied|unchanged|conflict|persist_failed|persisted|seed_loaded|seed_empty>`.
+A rejected request or response logs
+`derper: policy_sync node=<id> policy_revision=<n> sha=<first 12 hex characters> result=failure code=<code> failures=<count>`,
+with codes `request_failed`, `http_status`, `response_body`, `policy_invalid`,
+and `apply_invalid`. The log carries no policy content.
+
+SIGHUP does not reload the file in this mode. The process ignores the signal,
+keeps the current policy, and logs
+`derper: policy_sync SIGHUP ignored in policy sync mode`.
+
+The overlay rules above are unchanged: an allocation intersects the local static
+policy per network, account, and direction, with deny winning, unlimited acting
+as infinity, and finite rates taking the minimum. Sync mode persists the policy
+document, not the overlay, and the overlay remains in memory only.
+
+Rolling back to an image whose parser predates `policyRevision` requires
+deleting that field from the file first; such an image rejects the document this
+mode writes.
 
 ## Local verification and release boundary
 
