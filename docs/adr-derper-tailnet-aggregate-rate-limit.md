@@ -439,9 +439,30 @@ The shared admission token defines one trusted operations domain, not isolation
 between nodes: a holder can impersonate another whitelisted nodeId. Each nodeId
 shall have only one running instance. Clock rollback can reject a new boot under
 persistent fencing, leaving the new process on static policy. The design adds no
-lease, node certificate, account secret, or local overlay persistence file. The
-README distinguishes durable DO state from ephemeral local overlay; this ADR
+lease, node certificate, account secret, or local overlay persistence file. In
+policy sync mode the node maintains the policy document at
+`--tailnet-rate-config` as its own last-known-good file. What is persisted is
+the policy, not the overlay, and the overlay remains in memory only. The README
+still distinguishes durable DO state from ephemeral local overlay; this ADR
 does not define a second recovery protocol.
+
+The policy sync decision keeps that file current from the Worker instead of an
+operator. Each node pulls `POST /coordinator/policy` on the same origin, token,
+and HTTP client as reporting, once immediately after startup and then every 30
+seconds. A response must carry `policyRevision`; a response without one is
+invalid and changes nothing. The client applies a response only when its
+`policyRevision` is not smaller than the local one, and treats an equal revision
+with a different sha256 as a conflict that changes neither the file nor the
+local static policy. A non-conflicting revision applies in memory and rewrites
+the file atomically through a temporary file in the same directory, then fsyncs
+the file and the directory, so the derper process must be able to write that
+directory. A failed write keeps the applied bytes pending in memory, and every
+later cycle retries that write first, independent of whether its own request
+succeeds, returns non-200, or yields a conflict. A restart during an
+unrecovered write failure with an unreachable Worker runs on the older revision
+in the file, which can readmit a removed network or restore an old allowance. An
+image whose parser predates `policyRevision` cannot read the file this mode
+writes, so switching back to such an image requires deleting the field first.
 
 Prior real joint verification passed all 36 scenarios, including six coordinator
 scenarios with two real binaries, production reporting ticks, SQLite DO, and an
